@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -20,13 +21,27 @@ ASSETS = (
 )
 
 
+def supported_operator():
+    if (platform.system() != "Linux" or platform.machine() != "x86_64" or os.getuid() == 0
+            or "microsoft" in platform.release().lower() or platform.libc_ver()[0] != "glibc"):
+        return False
+    try:
+        info = platform.freedesktop_os_release()
+    except OSError:
+        return False
+    return info.get("ID") == "ubuntu" and info.get("VERSION_ID") == "24.04"
+
+
+requires_operator = unittest.skipUnless(supported_operator(), "requires a regular Ubuntu 24.04 x86_64 user")
+
+
 class ReleaseInstallTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.home = self.root / "home"
-        self.home.mkdir()
+        self.home.mkdir(mode=0o700)
         self.release = self.root / "assets"
         self.release.mkdir()
         self.bin = self.root / "commands"
@@ -55,6 +70,11 @@ class ReleaseInstallTest(unittest.TestCase):
 set -eu
 echo "$1 ${2:-}" >> "$BXDL_TEST_LOG"
 case "$1" in
+cli)
+  if [ "$2" = info ]; then
+    python3 -c 'import json, os; print(json.dumps({"data":{"executable":os.path.join(os.environ["HOME"],".local/bin/bxdl")}}))'
+  fi
+  ;;
 install)
   test "${BXDL_TEST_INSTALL_FAIL:-0}" = 0
   test "$3" = --destination
@@ -132,8 +152,26 @@ cp {shlex.quote(str(self.release))}/"${{3##*/}}" "$2"
         })
         self.assertFalse(self.log.exists())
 
-    @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64"
-                         and os.getuid() != 0, "installation requires a regular Linux x86_64 user")
+    def test_curl_failure_names_the_missing_tagged_asset(self):
+        absent = "SHA256SUMS.sig"
+        mock = self.bin / "curl"
+        mock.write_text(f"""#!/bin/sh
+set -eu
+while [ "$1" != '--output' ]; do shift; done
+name=${{3##*/}}
+if [ "$name" = {shlex.quote(absent)} ]; then exit 22; fi
+cp {shlex.quote(str(self.release))}/"$name" "$2"
+""")
+        mock.chmod(0o700)
+        result = self.script("--verify-only", offline=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"https://github.com/bwg-loonshots/bxdl/releases/download/{TAG}/{absent}", result.stderr)
+        self.assertIn("22", result.stderr)
+        self.assertNotIn(".bxdl-download-", result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    @requires_operator
     def test_runtime_verification_precedes_activation_and_helper_is_explicit(self):
         self.env["BXDL_TEST_INSTALL_FAIL"] = "1"
         self.assertNotEqual(self.script().returncode, 0)
@@ -147,6 +185,51 @@ cp {shlex.quote(str(self.release))}/"${{3##*/}}" "$2"
         retry = self.script("--install-helper")
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertIn("helper invoked", self.log.read_text())
+
+    @requires_operator
+    def test_group_writable_store_and_tag_require_targeted_recovery(self):
+        local = self.home / ".local"
+        local.mkdir(mode=0o700)
+        store = local / "share" / "BXDL-releases"
+        for directory, correction, corrected_mode in (
+            (local, "go-w", 0o755), (store / TAG, "700", 0o700)
+        ):
+            with self.subTest(directory=directory):
+                if directory != local:
+                    store.parent.mkdir(mode=0o700)
+                    store.mkdir(mode=0o700)
+                    directory.mkdir(mode=0o700)
+                directory.chmod(0o775)
+                previous = directory / "keep"
+                previous.write_bytes(b"operator data")
+                failure = self.script()
+                self.assertNotEqual(failure.returncode, 0)
+                self.assertIn("0775", failure.stderr)
+                self.assertIn(str(os.getuid()), failure.stderr)
+                chmod = ["chmod", correction, "--", str(directory)]
+                self.assertIn(shlex.join(chmod), failure.stderr)
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o775)
+                self.assertEqual(list(directory.iterdir()), [previous])
+                self.assertEqual(previous.read_bytes(), b"operator data")
+                subprocess.run(chmod, check=True)
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), corrected_mode)
+        recovered = self.script()
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+
+    @requires_operator
+    def test_symlink_store_is_preserved_without_suggesting_chmod(self):
+        unrelated = self.root / "shared"
+        unrelated.mkdir()
+        unrelated.chmod(0o775)
+        local = self.home / ".local"
+        local.symlink_to(unrelated)
+        failure = self.script()
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertIn(str(local), failure.stderr)
+        self.assertNotIn("chmod", failure.stderr)
+        self.assertEqual(os.readlink(local), str(unrelated))
+        self.assertEqual(stat.S_IMODE(unrelated.stat().st_mode), 0o775)
+        self.assertEqual(list(unrelated.iterdir()), [])
 
 
 if __name__ == "__main__":

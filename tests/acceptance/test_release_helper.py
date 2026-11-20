@@ -47,15 +47,22 @@ class TestReleaseHelper(unittest.TestCase):
                 inode=$(stat -c %i "$path")
                 bootstrap "$worker" "$expected"
                 test "$(stat -c %i "$path")" = "$inode"
-                if bootstrap "$second" "$different"; then exit 1; fi
+                if report=$(bootstrap "$second" "$different" 2>&1); then exit 1; fi
+                for detail in "$path" "$expected" "$different" "sha256sum --"; do
+                    printf '%s\n' "$report" | grep -F -q -- "$detail"
+                done
+                test "$(stat -c %i "$path")" = "$inode"
                 cmp "$path" "$worker"
                 mv "$path" "$path.saved"
                 ln -s "$path.saved" "$path"
-                if bootstrap "$worker" "$expected"; then exit 1; fi
+                if report=$(bootstrap "$worker" "$expected" 2>&1); then exit 1; fi
+                printf '%s\n' "$report" | grep -F -q -- "stat -- $path"
                 test -L "$path"
                 rm "$path"
                 chmod 0777 /usr/local/libexec/bxdl
-                if bootstrap "$worker" "$expected"; then exit 1; fi
+                if report=$(bootstrap "$worker" "$expected" 2>&1); then exit 1; fi
+                printf '%s\n' "$report" | grep -F -q -- "stat -- /usr/local/libexec/bxdl"
+                test "$(stat -c %a /usr/local/libexec/bxdl)" = 777
                 test ! -e "$path"
             '''
             subprocess.run(["sudo", "-n", "unshare", "--mount", "--propagation", "private", "--",

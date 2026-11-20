@@ -29,14 +29,22 @@ exec /usr/bin/sudo /bin/sh -eu -c '
     target=$dir/bxdl
     fail() { echo "$1" >&2; exit 3; }
     check_dir() {
-        [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u -- "$1")" = 0 ] || fail "Unsafe helper parent: $1"
+        [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u -- "$1")" = 0 ] ||
+            fail "관리자 실행기의 상위 경로는 root 소유의 실제 디렉터리여야 합니다. 관리자 점검 명령: stat -- $1"
         mode=$(stat -c %a -- "$1")
-        [ "$((0$mode & 0022))" -eq 0 ] && [ "$((0$mode & 0001))" -eq 1 ] || fail "Unsafe helper parent mode: $1"
+        [ "$((0$mode & 0022))" -eq 0 ] && [ "$((0$mode & 0001))" -eq 1 ] ||
+            fail "관리자 실행기 상위 경로 $1 (권한 $mode): 그룹·기타 쓰기를 제한하고 일반 사용자가 통과할 수 있어야 합니다. 관리자 점검 명령: stat -- $1"
     }
     check_existing() {
-        [ -f "$target" ] && [ ! -L "$target" ] && [ "$(stat -c %u:%g:%a:%h -- "$target")" = 0:0:755:1 ] || fail "Existing helper has unexpected metadata"
+        [ -f "$target" ] && [ ! -L "$target" ] && [ "$(stat -c %u:%g:%a:%h -- "$target")" = 0:0:755:1 ] ||
+            fail "기존 관리자 실행기 경로를 보존했습니다. root:root 소유, 권한 0755, 링크 수 1인 일반 파일이 필요합니다. 관리자 점검 명령: stat -- $target"
         digest=$(sha256sum < "$target")
-        [ "${digest%% *}" = "$expected" ] || fail "Existing helper differs; preserved for administrator review"
+        current=${digest%% *}
+        [ "$current" = "$expected" ] || fail "기존 관리자 실행기를 보존했습니다: $target
+기존 SHA-256: $current
+요청 SHA-256: $expected
+확인 명령: sha256sum -- $target
+이 실행기를 사용하는 노드와 교체 가능 여부를 서버 관리자에게 확인하세요."
     }
     for p in / /usr /usr/local; do check_dir "$p"; done
     for p in /usr/local/libexec "$dir"; do

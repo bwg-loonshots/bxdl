@@ -22,12 +22,20 @@ Ubuntu 24.04 x86_64 일반 사용자는 BXDL GitHub Releases에서 태그를 선
 | 단계 | 산출물 | 완료 기준 |
 | --- | --- | --- |
 | 1. 제작 | [릴리스 제작 도구](../tools/build-linux-release.py) | clean commit의 Linux 실행기·공급 lock·실제 JAR/JRE·고지 자료로 두 archive 제작·검증, 태그와 전체 파일 해시 서명 |
-| 2. 설치 | [사용자 스크립트](../scripts/install-bxdl.sh), [helper 설치](../scripts/install-linux-helper.sh), Rust `install` | 다운로드 또는 로컬 파일로 같은 검증 수행, Linux 서명 archive 추출·재실행 검증, 관리 CLI 설치와 기존 setup 연결 |
+| 2. 설치 | [사용자 스크립트](../scripts/install-bxdl.sh), [helper 설치](../scripts/install-linux-helper.sh), Rust `install` | 서명·추출·재실행 검사, 사용자 권한과 기존 CLI·helper 충돌 진단, 현재 진입점에서 `host check`와 `setup`으로 연결 |
 | 3. 배포 | [GitHub Actions](../.github/workflows/linux-release.yml) | 지정 태그에서 draft 제작. 공개 시 인수한 SHA256SUMS와 원격 파일을 재검사하고 같은 draft를 Pre-release로 전환 |
 | 4. 최초 공개 | 배포 조건을 승인한 NIGO JAR·제품 NOTICE/SBOM·대응 소스·릴리스 키·실제 장비 결과 | 인수자가 draft 자산으로 설치·초기화·systemd 운용 확인 후 유지관리자가 publish 실행 |
 | 5. 설치 경로 확인 | 공개 URL과 새 Ubuntu 사용자 환경 | 릴리스 페이지의 curl 명령으로 공개 자산 다운로드와 동일 설치 결과를 관측해 기록 |
 
 1~3 단계는 이 변경의 구현 범위다. 4~5 단계의 실제 수행 기록과 공개 URL은 첫 릴리스에 기록한다. 기존 비공개 빌드 키트는 그 전달본에 고정한 절차로 시험한다.
+
+### 설치 스크립트 회귀 검증
+
+공개 전에는 Ubuntu 24.04 x86_64 일반 사용자로 시험용 키로 서명한 CLI·runtime을 설치한다. `umask 0002`인 새 환경에서 설치를 마친 뒤 같은 태그를 다시 실행해 CLI 선택과 런타임 파일이 보존되는지 확인한다. 기존 상위 디렉터리가 `0775`이면 오류에 경로·현재 권한·사용자가 취할 조치가 표시되고, 본인 전용 경로의 권한을 바로잡은 뒤 같은 명령으로 이어갈 수 있어야 한다.
+
+기존 관리 CLI가 다른 경우 명시적으로 업데이트할 수 있어야 하며, 관리 대상 밖의 진입점과 시스템 helper 충돌은 별도로 검사한다. helper의 검증된 바이트가 다르면 기존·요청 SHA-256을 대조할 수 있어야 한다. 이 단계의 시험용 서명 패키지를 통과한 뒤에도 최초 공개에는 4단계의 **실제 draft** 설치·초기화·systemd 인수가 필요하다.
+
+2026-11-20 Ubuntu 24.04.5 x86_64 가상 머신의 새 일반 계정에서 시험용 HTTPS 서버와 서명된 자산으로 설치 경로를 검증했다. `umask 0002`에서 최초 설치와 같은 태그 재실행을 마쳤고, 재실행 전후 JAR의 inode와 수정 시각이 일치했다. `~/.local/share`의 `0775` 권한으로 중단된 뒤 안내에 따라 복구했고, 서로 다른 Linux 관리 CLI 빌드(`cadb61b1` → `0a69047`) 사이에서는 출력된 업데이트 명령을 실행한 뒤 설치를 마쳤다. 실제 RC.4 JAR와 공개 GitHub URL을 사용하는 인수는 4~5단계에 기록한다.
 
 ## 배포 담당자 실행 절차
 
