@@ -20,7 +20,7 @@ BXDL은 Rust 기반 개발 제품이며 **실제 Linux 설치·운용 검증과 
 | 사용자 편의성 평가 | 비공개 실기 1차 결과 수신 | 권한 조치에 도움을 받아 설치·운용 완료. 순차 설치 문답의 기본값, 취소 종료 코드와 개선된 CLI의 독립 사용성을 다음 통합 회차에서 검증 |
 | WSL2·Docker/Compose | 후속 | Linux 실물 기준 조합 검증 뒤 별도 구현·인수 |
 
-공개 다운로드용 Linux 설치는 릴리스 서명 확인 → `bxdl install <archive> --public-key <키>` → `setup new/apply`로 연결한다. [설치 안내](./linux-release.md)와 [릴리스 계획](../design/2026-11-18-linux-release-channel.md)에 제작·게시·첫 공개 인수 조건이 있다. 비공개 unsigned 후보는 전달본의 준비 도구로 추출한다. Linux의 root 공개 descriptor·고정 worker 위임 구현과 Mac의 승인된 exact runtime profile을 같은 인수 상태로 취급하지 않는다. 자세한 지원 조합은 [지원 범위](./support-matrix.md)를 따른다.
+공통 다운로드 설치기는 Ubuntu 24.04 x86_64와 Apple Silicon Mac을 감지해 해당 릴리스 자산의 서명을 확인한다. Ubuntu에서는 런타임을 설치하고 Mac에서는 고정 RC.4 archive·공개키·engine lock을 보관한다. 두 환경 모두 관리 CLI를 설치한 뒤 `setup new/apply`로 이어진다. [설치 안내](./linux-release.md)와 [릴리스 계획](../design/2026-11-18-linux-release-channel.md)에 제작·게시·첫 공개 인수 조건이 있다. 비공개 unsigned 후보는 전달본의 준비 도구로 추출한다. Linux의 root 공개 descriptor·고정 worker 위임 구현과 Mac의 승인된 exact runtime profile을 같은 인수 상태로 취급하지 않는다. 자세한 지원 조합은 [지원 범위](./support-matrix.md)를 따른다.
 
 ## 자동 검사와 실제 실행 근거
 

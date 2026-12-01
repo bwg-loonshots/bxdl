@@ -37,16 +37,21 @@ jobs:
         env:
           BXDL_REVISION: ${{ github.sha }}
         run: make build
-      - name: Exercise signed Linux download installation with fixture payloads
-        if: matrix.os == 'ubuntu-24.04'
+      - name: Exercise the signed download installer with the native CLI
         run: |
           # Use the same protected path layout as the release builder.
           umask 022
           work=$(mktemp -d /tmp/bxdl-release-test.XXXXXXXX)
           git archive HEAD | tar -x -C "$work"
           install -m 0755 bin/bxdl "$work/bxdl"
-          cd "$work"
-          BXDL_TEST_RELEASE_CLI="$work/bxdl" python3 -B -m unittest discover -s tests/acceptance -p test_linux_release_smoke.py
-          BXDL_TEST_LINUX_RELEASE_HELPER=1 python3 -B -m unittest discover -s tests/acceptance -p test_release_helper.py
+          cd -P "$work"
+          export BXDL_TEST_RELEASE_CLI="$PWD/bxdl"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            test "$(uname -m)" = arm64
+            python3 -B -m unittest discover -s tests/acceptance -p test_macos_release_smoke.py
+          else
+            python3 -B -m unittest discover -s tests/acceptance -p test_linux_release_smoke.py
+            BXDL_TEST_LINUX_RELEASE_HELPER=1 python3 -B -m unittest discover -s tests/acceptance -p test_release_helper.py
+          fi
       - name: Exercise CLI only (not engine or service acceptance)
         run: ./bin/bxdl version --json
