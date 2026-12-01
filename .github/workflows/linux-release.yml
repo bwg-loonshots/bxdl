@@ -1,4 +1,4 @@
-name: BXDL Linux release
+name: BXDL download release
 
 # Dispatch against the reviewed, protected release tag.
 on:
@@ -10,7 +10,11 @@ on:
         type: choice
         options: [draft, publish]
       accepted_sums_sha256:
-        description: 'publish 전 실제 장비에서 인수한 SHA256SUMS 파일의 SHA-256'
+        description: 'Ubuntu에서 인수한 SHA256SUMS의 SHA-256 (publish)'
+        type: string
+        required: false
+      accepted_darwin_sums_sha256:
+        description: 'Mac을 포함한 태그에서 인수한 SHA256SUMS-darwin-arm64의 SHA-256 (publish)'
         type: string
         required: false
 
@@ -25,6 +29,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     environment: bxdl-linux-release
+    outputs:
+      darwin: ${{ steps.policy.outputs.darwin }}
     permissions:
       contents: write
     env:
@@ -33,6 +39,7 @@ jobs:
       POLICY_ROOT: packaging/public-releases
       OPERATION: ${{ inputs.operation }}
       ACCEPTED_SUMS: ${{ inputs.accepted_sums_sha256 }}
+      ACCEPTED_DARWIN_SUMS: ${{ inputs.accepted_darwin_sums_sha256 }}
     defaults:
       run:
         shell: bash
@@ -52,20 +59,41 @@ jobs:
           mkdir -m 700 "$work/operator"
           echo "BXDL_RELEASE_WORK=$work" >> "$GITHUB_ENV"
       - name: Check release tag and distribution inputs
+        id: policy
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLIC_ENGINE_SHA256: ${{ vars.BXDL_PUBLIC_ENGINE_SHA256 }}
+          PUBLIC_DARWIN_ENGINE_SHA256: ${{ vars.BXDL_PUBLIC_DARWIN_ENGINE_SHA256 }}
         run: |
           cd "$BXDL_RELEASE_WORK/src"
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]
           [[ "$OPERATION" == draft || "$OPERATION" == publish ]]
-          if [[ "$OPERATION" == publish ]]; then [[ "$ACCEPTED_SUMS" =~ ^[a-f0-9]{64}$ ]]; fi
+          require_sha256() {
+            [[ "$2" =~ ^[a-f0-9]{64}$ ]] || { echo "Missing or invalid SHA-256 for $1" >&2; exit 1; }
+          }
+          if [[ "$OPERATION" == publish ]]; then require_sha256 accepted_sums_sha256 "$ACCEPTED_SUMS"; fi
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$(git rev-parse HEAD)"
-          test "$PUBLIC_ENGINE_SHA256" = "$(jq -er .jarSha256 packaging/engine-lock.rc4-temurin-linux-development.json)"
-          for file in release-public.pem THIRD_PARTY_NOTICES SBOM.json RELEASE.md; do
+          require_sha256 BXDL_PUBLIC_ENGINE_SHA256 "$PUBLIC_ENGINE_SHA256"
+          linux_jar=$(jq -er .jarSha256 packaging/engine-lock.rc4-temurin-linux-development.json)
+          test "$PUBLIC_ENGINE_SHA256" = "$linux_jar"
+          for file in release-public.pem THIRD_PARTY_NOTICES SBOM.json RELEASE.md nigo-notices/manifest.json; do
             test -s "$POLICY_ROOT/$TAG/$file"
             test ! -L "$POLICY_ROOT/$TAG/$file"
           done
+          policy="$POLICY_ROOT/$TAG/darwin-arm64"
+          darwin=false
+          if [[ -e "$policy" || -L "$policy" ]]; then
+            test -d "$policy" && test ! -L "$policy" || exit 1
+            require_sha256 BXDL_PUBLIC_DARWIN_ENGINE_SHA256 "$PUBLIC_DARWIN_ENGINE_SHA256"
+            mac_jar=$(jq -er .jarSha256 packaging/engine-lock.rc4-temurin-development.json)
+            test "$PUBLIC_DARWIN_ENGINE_SHA256" = "$mac_jar"
+            for file in THIRD_PARTY_NOTICES SBOM.json runtime-source.json; do
+              test -s "$policy/$file" && test ! -L "$policy/$file" || exit 1
+            done
+            if [[ "$OPERATION" == publish ]]; then require_sha256 accepted_darwin_sums_sha256 "$ACCEPTED_DARWIN_SUMS"; fi
+            darwin=true
+          fi
+          echo "darwin=$darwin" >> "$GITHUB_OUTPUT"
           mkdir -m 700 "$BXDL_RELEASE_WORK/bxdl-input"
       - name: Build native CLI and run regressions
         if: inputs.operation == 'draft'
@@ -110,7 +138,8 @@ jobs:
           policy="$POLICY_ROOT/$TAG"
           python3 -B tools/build-linux-release.py --tag "$TAG" --cli "$PWD/bin/bxdl" \
             --jar "$inputs/nigo.jar" --jre-archive "$inputs/jre.tar.gz" --signing-key "$key" \
-            --notices "$policy/THIRD_PARTY_NOTICES" --sbom "$policy/SBOM.json" --output "$BXDL_RELEASE_WORK/bxdl-assets"
+            --notices "$policy/THIRD_PARTY_NOTICES" --sbom "$policy/SBOM.json" \
+            --nigo-notices "$policy/nigo-notices" --output "$BXDL_RELEASE_WORK/bxdl-assets"
       - name: Download accepted draft
         if: inputs.operation == 'publish'
         env:
@@ -120,12 +149,30 @@ jobs:
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
           gh release download "$TAG" --dir "$BXDL_RELEASE_WORK/bxdl-assets"
       - name: Check exact asset set, tag and download installation
+        env:
+          DARWIN: ${{ steps.policy.outputs.darwin }}
         run: |
           cd "$BXDL_RELEASE_WORK/src"
           assets="$BXDL_RELEASE_WORK/bxdl-assets"
           trusted="$PWD/$POLICY_ROOT/$TAG/release-public.pem"
-          diff -u <(printf '%s\n' SHA256SUMS SHA256SUMS.sig bxdl-cli-linux-amd64.tar.gz bxdl-linux-amd64 \
-            bxdl-runtime-linux-amd64.tar.gz install-bxdl.sh install-linux-helper.sh release-public.pem release.json | LC_ALL=C sort) \
+          files=(SHA256SUMS SHA256SUMS.sig bxdl-cli-linux-amd64.tar.gz bxdl-linux-amd64
+            bxdl-runtime-linux-amd64.tar.gz install-bxdl.sh install-linux-helper.sh release-public.pem release.json)
+          if [[ "$DARWIN" == true && "$OPERATION" == publish ]]; then
+            files+=(SHA256SUMS-darwin-arm64 SHA256SUMS-darwin-arm64.sig bxdl-cli-darwin-arm64.tar.gz
+              bxdl-darwin-arm64 bxdl-runtime-darwin-arm64.tar.gz release-darwin-arm64.json
+              runtime-public-darwin-arm64.pem engine-lock-darwin-arm64.json THIRD_PARTY_NOTICES-darwin-arm64 SBOM-darwin-arm64.json)
+            printf '%s  %s\n' "$ACCEPTED_DARWIN_SUMS" "$assets/SHA256SUMS-darwin-arm64" | sha256sum --check --status
+            test "$(jq -er .sourceCommit "$assets/release-darwin-arm64.json")" = "$(git rev-parse HEAD)"
+            receipt=results/2026-11-15-rc4-runtime-assembly.json
+            jq -er '[.package.archiveSha256, "bxdl-runtime-darwin-arm64.tar.gz"],
+                    [.package.externalPublicKeySha256, "runtime-public-darwin-arm64.pem"],
+                    [.engine.lockSha256, "engine-lock-darwin-arm64.json"] | join("  ")' "$receipt" |
+              (cd "$assets" && sha256sum --strict --check --status)
+            cmp "$assets/THIRD_PARTY_NOTICES-darwin-arm64" "$POLICY_ROOT/$TAG/darwin-arm64/THIRD_PARTY_NOTICES"
+            cmp "$assets/SBOM-darwin-arm64.json" "$POLICY_ROOT/$TAG/darwin-arm64/SBOM.json"
+            sh scripts/install-bxdl.sh --version "$TAG" --public-key "$trusted" --from-dir "$assets" --verify-only --platform darwin-arm64
+          fi
+          diff -u <(printf '%s\n' "${files[@]}" | LC_ALL=C sort) \
             <(find "$assets" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
           if [[ "$OPERATION" == publish ]]; then
             printf '%s  %s\n' "$ACCEPTED_SUMS" "$assets/SHA256SUMS" | sha256sum --check --status
@@ -137,38 +184,47 @@ jobs:
           test "$(jq -er .sourceCommit "$assets/release.json")" = "$(git rev-parse HEAD)"
           HOME="$BXDL_RELEASE_WORK/operator" sh scripts/install-bxdl.sh --version "$TAG" --public-key "$trusted" --from-dir "$assets"
           HOME="$BXDL_RELEASE_WORK/operator" "$BXDL_RELEASE_WORK/operator/.local/bin/bxdl" cli info --json
+          runtime="$BXDL_RELEASE_WORK/operator/.local/share/BXDL-releases/$TAG/runtime-package"
+          installed_notices=$(python3 -B tools/nigo_notice_bundle.py --source "$POLICY_ROOT/$TAG/nigo-notices" \
+            --installed "$runtime/licenses/nigo" --jar "$runtime/engine/nigo-node.jar")
+          expected_notices=$(jq -er .manifestSha256.nigoNotices "$assets/release.json")
+          test "$installed_notices" = "$expected_notices"
           BXDL_TEST_LINUX_RELEASE_HELPER=1 python3 -B -m unittest discover -s tests/acceptance -p test_release_helper.py
           sha256sum "$assets/SHA256SUMS" >> "$GITHUB_STEP_SUMMARY"
       - name: Create draft or publish verified files
         env:
           GH_TOKEN: ${{ github.token }}
+          DARWIN: ${{ steps.policy.outputs.darwin }}
         run: |
           cd "$BXDL_RELEASE_WORK/src"
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$(git rev-parse HEAD)"
           notes="$BXDL_RELEASE_WORK/bxdl-notes.md"
           cp "$POLICY_ROOT/$TAG/RELEASE.md" "$notes"
           installer_sha=$(sha256sum scripts/install-bxdl.sh | cut -d' ' -f1)
+          platforms="Ubuntu 24.04 x86_64"
+          if [[ "$DARWIN" == true ]]; then platforms="$platforms · Apple Silicon Mac"; fi
           cat >> "$notes" <<INSTALL
 
-          ## Ubuntu 24.04 x86_64 설치
+          ## $platforms 설치
 
           조직이 별도로 제공한 서명 공개키 경로를 BXDL_TRUST_KEY에 설정하고 새 디렉터리에서 실행하세요.
 
           \`\`\`sh
           curl -fsSL --proto '=https' --proto-redir '=https' 'https://github.com/bwg-loonshots/bxdl/releases/download/$TAG/install-bxdl.sh' -o install-bxdl.sh &&
-          printf '%s  %s\n' '$installer_sha' install-bxdl.sh | sha256sum -c - &&
+          python3 -I -c 'import hashlib, sys; sys.exit(0 if hashlib.sha256(open("install-bxdl.sh","rb").read()).hexdigest() == sys.argv[1] else "install-bxdl.sh SHA-256 mismatch")' '$installer_sha' &&
           sh ./install-bxdl.sh --version '$TAG' --public-key "\${BXDL_TRUST_KEY:?set trusted public key path}"
           \`\`\`
           INSTALL
           if [[ "$OPERATION" == draft ]]; then
             gh release create "$TAG" "$BXDL_RELEASE_WORK/bxdl-assets/"* --verify-tag --draft --prerelease --latest=false \
-              --title "BXDL Linux $TAG" --notes-file "$notes"
+              --title "BXDL $TAG" --notes-file "$notes"
           else
             # Verify the remote asset digests again immediately before publishing.
             rid=$(gh release view "$TAG" --json isDraft,databaseId --jq 'select(.isDraft) | .databaseId')
             test -n "$rid"
             gh api "repos/$GITHUB_REPOSITORY/releases/$rid/assets?per_page=100" > "$BXDL_RELEASE_WORK/bxdl-remote.json"
-            jq -e 'length == 9' "$BXDL_RELEASE_WORK/bxdl-remote.json" >/dev/null
+            local_files=("$BXDL_RELEASE_WORK/bxdl-assets/"*)
+            jq -e --argjson count "${#local_files[@]}" 'length == $count' "$BXDL_RELEASE_WORK/bxdl-remote.json" >/dev/null
             for file in "$BXDL_RELEASE_WORK/bxdl-assets/"*; do
               digest=$(sha256sum "$file" | cut -d' ' -f1)
               jq -e --arg name "${file##*/}" --arg hash "sha256:$digest" \
@@ -178,6 +234,8 @@ jobs:
           fi
       - name: Verify anonymous curl download from the published URL
         if: inputs.operation == 'publish'
+        env:
+          DARWIN: ${{ steps.policy.outputs.darwin }}
         run: |
           cd "$BXDL_RELEASE_WORK/src"
           url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/install-bxdl.sh"
@@ -185,3 +243,104 @@ jobs:
           curl --disable -fsSL --retry 3 --retry-all-errors --proto '=https' --proto-redir '=https' "$url" -o "$downloaded"
           cmp scripts/install-bxdl.sh "$downloaded"
           sh "$downloaded" --version "$TAG" --public-key "$PWD/$POLICY_ROOT/$TAG/release-public.pem" --verify-only
+          if [[ "$DARWIN" == true ]]; then
+            sh "$downloaded" --version "$TAG" --public-key "$PWD/$POLICY_ROOT/$TAG/release-public.pem" --verify-only --platform darwin-arm64
+          fi
+
+  macos_draft:
+    needs: release
+    if: inputs.operation == 'draft' && needs.release.outputs.darwin == 'true'
+    runs-on: macos-15
+    timeout-minutes: 35
+    environment: bxdl-linux-release
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build the Apple Silicon management CLI
+        run: |
+          umask 022
+          test "$(uname -m)" = arm64
+          work=$(mktemp -d /private/tmp/bxdl-darwin.XXXXXXXX)
+          git init --quiet "$work/src"
+          git -C "$work/src" fetch --quiet --depth=1 "file://$GITHUB_WORKSPACE" HEAD
+          git -C "$work/src" checkout --quiet --detach FETCH_HEAD
+          cd "$work/src"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 "$work/operator" "$work/supply"
+          openssl_bin="$(brew --prefix openssl@3)/bin"
+          test -x "$openssl_bin/openssl"
+          echo "$openssl_bin" >> "$GITHUB_PATH"
+          echo "BXDL_RELEASE_WORK=$work" >> "$GITHUB_ENV"
+          rustup toolchain install 1.86.0 --profile minimal
+          BXDL_REVISION="$GITHUB_SHA" cargo build --locked --release --target aarch64-apple-darwin
+          install -m 0755 target/aarch64-apple-darwin/release/bxdl "$work/bxdl"
+      - name: Receive the pinned Mac runtime and its original verification key
+        env:
+          GH_TOKEN: ${{ secrets.BXDL_DARWIN_SUPPLY_READ_TOKEN }}
+        run: |
+          umask 077
+          cd "$BXDL_RELEASE_WORK/src"
+          source_spec="packaging/public-releases/$TAG/darwin-arm64/runtime-source.json"
+          repo=$(jq -er '.repository | select(test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"))' "$source_spec")
+          supply_tag=$(jq -er '.tag | select(test("^[A-Za-z0-9][A-Za-z0-9._-]*$"))' "$source_spec")
+          gh release download "$supply_tag" --repo "$repo" --dir "$BXDL_RELEASE_WORK/supply" \
+            --pattern bxdl-runtime-darwin-arm64.tar.gz --pattern runtime-public-darwin-arm64.pem
+      - name: Assemble, sign and install the Mac release assets
+        env:
+          SIGNING_KEY: ${{ secrets.BXDL_RELEASE_SIGNING_KEY_PEM }}
+        run: |
+          cd "$BXDL_RELEASE_WORK/src"
+          umask 077
+          key=$(mktemp "$BXDL_RELEASE_WORK/signing.XXXXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          policy="packaging/public-releases/$TAG"
+          assets="$BXDL_RELEASE_WORK/assets"
+          python3 -B tools/build-darwin-release.py --tag "$TAG" --cli "$BXDL_RELEASE_WORK/bxdl" \
+            --runtime-archive "$BXDL_RELEASE_WORK/supply/bxdl-runtime-darwin-arm64.tar.gz" \
+            --runtime-public-key "$BXDL_RELEASE_WORK/supply/runtime-public-darwin-arm64.pem" --signing-key "$key" \
+            --notices "$policy/darwin-arm64/THIRD_PARTY_NOTICES" --sbom "$policy/darwin-arm64/SBOM.json" --output "$assets"
+          cmp "$assets/release-public.pem" "$policy/release-public.pem"
+          HOME="$BXDL_RELEASE_WORK/operator" sh scripts/install-bxdl.sh --version "$TAG" \
+            --public-key "$PWD/$policy/release-public.pem" --from-dir "$assets"
+          HOME="$BXDL_RELEASE_WORK/operator" "$BXDL_RELEASE_WORK/operator/.local/bin/bxdl" cli info --json
+      - name: Add verified Mac assets to the same draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$BXDL_RELEASE_WORK/assets"
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          rid=$(gh release view "$TAG" --json isDraft,databaseId --jq 'select(.isDraft) | .databaseId')
+          test -n "$rid"
+          remote="$BXDL_RELEASE_WORK/remote-assets.json"
+          gh api "repos/$GH_REPO/releases/$rid/assets?per_page=100" > "$remote"
+          missing=()
+          for file in *; do
+            digest="sha256:$(shasum -a 256 "$file" | cut -d' ' -f1)"
+            existing=$(jq -r --arg name "$file" '.[] | select(.name == $name) | .digest' "$remote")
+            if [[ -n "$existing" ]]; then
+              test "$existing" = "$digest"
+            else
+              # Common assets must already belong to the Linux draft.
+              [[ "$file" != install-bxdl.sh && "$file" != release-public.pem ]] || exit 1
+              missing+=("$file")
+            fi
+          done
+          if (( ${#missing[@]} )); then gh release upload "$TAG" "${missing[@]}"; fi
+          gh api "repos/$GH_REPO/releases/$rid/assets?per_page=100" > "$remote"
+          for file in *; do
+            digest="sha256:$(shasum -a 256 "$file" | cut -d' ' -f1)"
+            jq -e --arg name "$file" --arg digest "$digest" \
+              '[.[] | select(.name == $name and .digest == $digest)] | length == 1' "$remote" >/dev/null
+          done
+          shasum -a 256 SHA256SUMS-darwin-arm64 >> "$GITHUB_STEP_SUMMARY"

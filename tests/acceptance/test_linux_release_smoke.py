@@ -16,6 +16,8 @@ import unittest
 
 from test_build_linux_release import release
 from test_linux_runtime_supply import Fixture as RuntimeFixture
+from test_nigo_notice_bundle import write_notice_fixture
+import nigo_notice_bundle
 
 
 TEST_CLI = os.environ.get("BXDL_TEST_RELEASE_CLI")
@@ -35,12 +37,13 @@ def build_release(root, binary, assets, signing_key, trusted_pub):
 
     supply = RuntimeFixture(root)
     args = SimpleNamespace(jar=root / "fixture.jar", jre_archive=supply.archive, signing_key=signing_key,
-                           notices=root / "NOTICE", sbom=root / "SBOM.json")
+                           notices=root / "NOTICE", sbom=root / "SBOM.json", nigo_notices=root / "nigo-notices")
     args.jar.write_bytes(b"inert engine for packaging fixture")
     args.notices.write_text("Fixture unsigned inputs for local test only.")
     args.sbom.write_text('{"fixture":true}')
     engine = {"jarSha256": release.contract.digest(args.jar),
               "expected": {"source": {"commit": "b"*40}, "contract": {"fingerprint": "c"*64}}}
+    write_notice_fixture(args.nigo_notices, engine["jarSha256"])
     candidate = {"runtimeLock": {"path": str(supply.lock), "sha256": supply.lock_hash}}
     manifests = release.build_archives(args, root, assets, identity["revision"], identity["version"],
                                        candidate, supply.document, engine)
@@ -104,6 +107,12 @@ class LinuxReleaseSmoke(unittest.TestCase):
         self.assertEqual(release.contract.digest(jar), self.jar_sha)
         self.assertEqual(release.contract.digest(java), self.java_sha)
         self.assertEqual(release.contract.digest(self.runtime / "bin/bxdl"), release.contract.digest(self.binary))
+        notice_source = self.root / "nigo-notices"
+        notice_dir = self.runtime / "licenses/nigo"
+        notice_digest = release.contract.digest(notice_source / "manifest.json")
+        metadata = json.loads((self.assets / "release.json").read_bytes())
+        self.assertEqual(metadata["manifestSha256"]["nigoNotices"], notice_digest)
+        self.assertEqual(nigo_notice_bundle.verify(notice_source, notice_dir, self.jar_sha), notice_digest)
         info = self.cli_info()
         self.assertEqual(info["status"], "READY")
         self.assertEqual(info["current"]["revision"], self.identity["revision"])
@@ -125,7 +134,12 @@ class LinuxReleaseSmoke(unittest.TestCase):
         node.parent.mkdir(parents=True)
         node.write_bytes(b"existing operator session")
         original = jar.stat()
+        terms = notice_dir / "TERMS.txt"
+        original_terms = terms.stat()
         self.bootstrap()
+        self.assertEqual(nigo_notice_bundle.verify(notice_source, notice_dir, self.jar_sha), notice_digest)
+        self.assertEqual((terms.stat().st_ino, terms.stat().st_mtime_ns),
+                         (original_terms.st_ino, original_terms.st_mtime_ns))
         self.assertEqual((jar.stat().st_ino, jar.stat().st_mtime_ns), (original.st_ino, original.st_mtime_ns))
         self.assertEqual(self.cli_info()["activation"], info["activation"])
         self.assertEqual(node.read_bytes(), b"existing operator session")
